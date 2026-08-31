@@ -27,6 +27,7 @@ from .weight import (
 
 _IO_URING_ENV = "FREETOKEN_PLE_IO_URING"
 _SYNC_ENV = "FREETOKEN_PLE_SYNC"  # auto | wait | gate
+_PROBE_TOKEN = 7  # arbitrary non-zero payload the probe's stream WRITE must land
 
 logger = init_logger(__name__)
 
@@ -162,23 +163,77 @@ class DiskRowTable:
         logger.info_rank0(f"PLE disk backend: {self._store.io_backend()}, {sync}")
 
     def _probe_wait_sync(self, mode: str) -> bool:
+        """Pick flag-sync over launch-gating, without ever risking a stuck init.
+
+        The driver is asked first (``CAN_USE_64_BIT_STREAM_MEM_OPS``): a device that refuses
+        memops must never reach the functional probe, because a WAIT the GPU accepts but never
+        satisfies cannot be cancelled and would hang here forever. An unknown answer (pre-12.2
+        driver) still falls through, which is safe because the probe's WAIT is pre-satisfied.
+        """
         from freetoken.kernel import _ple_store
 
         if mode == "gate":
             return False
-        scratch = alloc_pinned_tensor(1, dtype=torch.int64)
-        scratch.zero_()
-        stream = torch.cuda.current_stream(self._device)
-        ok = (
-            _ple_store.memop_write(stream.cuda_stream, device_ptr(scratch), 7) == 0
-            and _ple_store.memop_wait_geq(stream.cuda_stream, device_ptr(scratch), 7) == 0
-        )
-        if ok:
-            stream.synchronize()
-            ok = int(scratch[0]) == 7
+        # -1 = the driver is too old to answer; only an explicit 0 vetoes the probe
+        ok = _ple_store.memops_supported(self._device.index) != 0 and self._run_memop_probe()
         if mode == "wait" and not ok:
             raise RuntimeError("FREETOKEN_PLE_SYNC=wait but stream memops are unavailable")
         return ok
+
+    def _run_memop_probe(self) -> bool:
+        """Enqueue the two memops the graph path needs and confirm they took effect.
+
+        Ordering is the safety property. The WAIT goes first against a flag the host has
+        already signalled -- the same release store ``flush`` uses -- so a driver that accepts
+        the op cannot block the stream, and the scratch page is synchronized before it dies no
+        matter which enqueue fails.
+        """
+        from freetoken.kernel import _ple_store
+
+        scratch = alloc_pinned_tensor(2, dtype=torch.int64)
+        scratch.zero_()
+        wait_addr, write_addr = device_ptr(scratch), device_ptr(scratch) + scratch.element_size()
+        _ple_store.signal_flag(scratch.data_ptr())  # WAIT(>=1) is satisfied before it is queued
+        stream = torch.cuda.current_stream(self._device)
+        queued = _ple_store.memop_wait_geq(stream.cuda_stream, wait_addr, 1) == 0
+        ok = queued
+        try:
+            if ok:
+                ok = _ple_store.memop_write(stream.cuda_stream, write_addr, _PROBE_TOKEN) == 0
+        finally:
+            if queued:
+                try:
+                    stream.synchronize()
+                except BaseException:
+                    # a queued memop may still target this page: strand it rather than free it
+                    self._stranded_probe_scratch = scratch
+                    raise
+        return ok and int(scratch[1]) == _PROBE_TOKEN
+
+    # ---------------- lifetime ----------------
+
+    def close(self) -> None:
+        """Drop the reader and the checkpoint handles; idempotent, and later fills raise.
+
+        Windows holds every shard file open for the store's lifetime, so waiting for the
+        garbage collector keeps the checkpoint directory locked. The pinned staging and the
+        device buffers are plain tensors and go with the object.
+        """
+        store = getattr(self, "_store", None)
+        if store is not None:
+            store.close()
+
+    def __enter__(self) -> DiskRowTable:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:  # interpreter teardown: the handles go with the process anyway
+            pass
 
     # ---------------- host side (engine thread, before the forward launches) ----------------
 

@@ -102,6 +102,27 @@ def _make_table(tmp_path):
     return disk, oracle, args
 
 
+def _exclusive_open_error(path) -> int:
+    """0 if ``path`` opens with dwShareMode=0, else the Win32 error (32 = sharing violation).
+
+    The store's own handles allow sharing, so this is the only way to observe from Python
+    whether they are really gone.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = k32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)  # GENERIC_READ, OPEN_EXISTING
+    if handle == ctypes.c_void_p(-1).value:
+        return ctypes.get_last_error()
+    k32.CloseHandle(handle)
+    return 0
+
+
 def _decode_batch(history, token):
     req = SimpleNamespace(
         input_ids=torch.tensor(history, dtype=torch.int32),
@@ -183,6 +204,10 @@ def test_layouts_readers_and_errors(tmp_path):
         paths=[str(fa), str(fb)], extent_file=[0, 1, 0, 1],
         extent_base=[1231, 0, 1231 + nb + 77, nb + 4095], **kwargs,
     )
+    multi_pool = _ple_store.PleStore(
+        paths=[str(fa), str(fb)], extent_file=[0, 1, 0, 1],
+        extent_base=[1231, 0, 1231 + nb + 77, nb + 4095], use_io_uring=False, **kwargs,
+    )
     tokens = torch.randint(0, eos, (40,), generator=gen, dtype=torch.int64)
     ctx = torch.cat((torch.tensor([eos, eos], dtype=torch.int64), tokens))
 
@@ -193,13 +218,18 @@ def test_layouts_readers_and_errors(tmp_path):
         return staging
 
     assert torch.equal(run(multi), run(ref)), "multi-extent vs flat"
+    # the portable reader has to handle the same unaligned extent bases and the aligned span
+    # that runs past EOF on the last extent, not just the flat file
+    assert torch.equal(run(multi_pool), run(ref)), "multi-extent pread-pool vs flat"
 
     # thread-pool fallback must produce the same bytes as io_uring
     ring, _, args = _make_store(tmp_path)
     pool, _, _ = _make_store(tmp_path, write=False, use_io_uring=False)
     if os.name == "nt":
-        assert ring.io_backend().startswith("iocp"), ring.io_backend()
-        assert pool.io_backend().startswith("pread-pool"), pool.io_backend()
+        # exact strings, NO_BUFFERING included, are asserted in
+        # test_windows_readers_reach_the_device_unbuffered
+        assert ring.io_backend().startswith("iocp, "), ring.io_backend()
+        assert pool.io_backend().startswith("pread-pool, "), pool.io_backend()
     gen2 = torch.Generator().manual_seed(31)
     seq = torch.randint(0, EOS, (150,), generator=gen2, dtype=torch.int64).tolist()
     assert torch.equal(_fill(pool, args, (EOS, EOS), seq), _fill(ring, args, (EOS, EOS), seq)), "pool vs ring"
@@ -258,6 +288,85 @@ def test_layouts_readers_and_errors(tmp_path):
         DiskRowTable(source_from_safetensors(str(tmp_path)), constants)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="FILE_FLAG_NO_BUFFERING is the Windows direct path")
+def test_windows_readers_reach_the_device_unbuffered(tmp_path):
+    """Both Windows readers must open the table unbuffered, or the device must say why not.
+
+    Silently accepting "buffered 1/1 files" would hide exactly the regression this backend
+    exists to prevent, so the only accepted alternative is an explicit skip carrying the
+    device's own reason.
+    """
+    path = tmp_path / "ple-table.bin"
+    store, _, _ = _make_store(tmp_path)
+    blocked = _ple_store.direct_io_status(str(path))
+    if blocked:
+        store.close()
+        pytest.skip(f"{path} cannot serve FILE_FLAG_NO_BUFFERING: {blocked}")
+    pool, _, _ = _make_store(tmp_path, write=False, use_io_uring=False)
+    assert store.io_backend() == "iocp, NO_BUFFERING", store.io_backend()
+    assert pool.io_backend() == "pread-pool, NO_BUFFERING", pool.io_backend()
+    store.close()
+    pool.close()
+
+
+def test_reader_drains_read_errors_and_stays_reusable(tmp_path):
+    """Truncate the table under an open store: the deep pipeline then fails mid-batch.
+
+    This is the only fault the public seam can inject deterministically, and it is the one that
+    matters: rows past the new EOF fail with up to ``capacity`` reads still outstanding, so the
+    error path has to cancel and reap every one of them before the bounce slots are reused.
+    On Windows that is ``IocpBatchReader::drain()``; on Linux the io_uring / pread-pool drain.
+    """
+    store, table, args = _make_store(tmp_path)
+    path = tmp_path / "ple-table.bin"
+    intact = path.read_bytes()
+    emb = _embedding()
+    gen = torch.Generator().manual_seed(37)
+    seq = torch.randint(0, EOS, (200,), generator=gen, dtype=torch.int64).tolist()
+    want = table[emb.row_ids(_meta([seq], [[EOS, EOS]])).reshape(-1)].reshape(-1)
+    assert torch.equal(_fill(store, args, (EOS, EOS), seq), want), "healthy baseline"
+
+    with open(path, "r+b") as fh:
+        fh.truncate(4096)
+    with pytest.raises(Exception, match="short read"):
+        _fill(store, args, (EOS, EOS), seq)
+    # a stale completion left behind by the first drain would land on a reused slot here
+    with pytest.raises(Exception, match="short read"):
+        _fill(store, args, (EOS, EOS), seq)
+
+    path.write_bytes(intact)
+    assert torch.equal(_fill(store, args, (EOS, EOS), seq), want), "reusable after drain"
+    store.close()
+
+    # destruction straight after a failing round: close() drains the reader before it frees the
+    # bounce buffer, so nothing the kernel still owns can be pointing into it.
+    doomed, _, _ = _make_store(tmp_path, write=False)
+    with open(path, "r+b") as fh:
+        fh.truncate(4096)
+    with pytest.raises(Exception, match="short read"):
+        _fill(doomed, args, (EOS, EOS), seq)
+    del doomed
+    path.write_bytes(intact)
+
+
+def test_store_close_releases_files_and_fails_loudly(tmp_path):
+    store, _, args = _make_store(tmp_path)
+    path = tmp_path / "ple-table.bin"
+    _fill(store, args, (EOS, EOS), [3, 4, 5])
+    assert not store.closed()
+    if os.name == "nt":
+        assert _exclusive_open_error(path) == 32, "the open store should still hold the shard"
+
+    store.close()
+    store.close()  # idempotent: the second call must not double-free the bounce buffer
+    assert store.closed()
+    if os.name == "nt":
+        assert _exclusive_open_error(path) == 0, "close must release the shard handles"
+    for call in (lambda: store.stage(0, 0, 0), lambda: store.flush(0), store.io_backend):
+        with pytest.raises(Exception, match="PleStore is closed"):
+            call()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows path handling")
 def test_windows_unicode_checkpoint_path(tmp_path):
     folder = tmp_path / "PLE-模型-é"
@@ -300,6 +409,69 @@ def test_disk_table_matches_oracle(tmp_path):
     disk.host_fill_batch(SimpleNamespace(is_decode=False, padded_reqs=[fresh, cont]), use_graph=False)
     ids = emb.row_ids(_meta([prompt[:4], prompt[4:]], [[EOS, EOS], [prompt[2], prompt[3]]])).cuda()
     assert _bitwise_equal(disk.lookup(ids), oracle.lookup(ids)), "hook prefill"
+
+
+@requires_cuda
+def test_disk_table_close_is_idempotent(tmp_path):
+    disk, _, _ = _make_table(tmp_path)
+    run = [torch.tensor([EOS, EOS, 3])]
+    with disk:
+        disk.fill(run, graph=False)
+    assert disk._store.closed(), "the context manager must release the checkpoint handles"
+    disk.close()
+    with pytest.raises(Exception, match="PleStore is closed"):
+        disk.fill(run, graph=False)
+
+
+@requires_cuda
+def test_probe_synchronizes_a_queued_memop_before_the_scratch_dies(tmp_path, monkeypatch):
+    """A rejected WRITE must not leave the probe's pinned page freed under a queued WAIT.
+
+    Nothing here fakes a working handshake: the WAIT is the real driver call against a flag the
+    host has already signalled (which is also why it cannot block), and only the WRITE fails.
+    """
+    from freetoken.kernel.pinned import alloc_pinned_tensor, device_ptr
+
+    disk, _, _ = _make_table(tmp_path)
+    real = torch.cuda.current_stream()
+
+    # a pre-satisfied WAIT is safe to ask for, and tells us whether this device queues memops
+    flag = alloc_pinned_tensor(1, dtype=torch.int64)
+    _ple_store.signal_flag(flag.data_ptr())
+    queues = (_ple_store.memops_supported(disk._device.index) != 0
+              and _ple_store.memop_wait_geq(real.cuda_stream, device_ptr(flag), 1) == 0)
+    real.synchronize()
+
+    class SpyStream:
+        """Counts the probe's synchronize() calls; everything else is the real stream."""
+
+        def __init__(self):
+            self.syncs = 0
+
+        @property
+        def cuda_stream(self):
+            return real.cuda_stream
+
+        def synchronize(self):
+            self.syncs += 1
+            real.synchronize()
+
+    spy = SpyStream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: spy)
+
+    monkeypatch.setattr(_ple_store, "memop_write", lambda *a: -1)
+    assert disk._probe_wait_sync("auto") is False, "auto must fall back to launch-gating"
+    assert spy.syncs == (1 if queues else 0), "a queued WAIT must be synchronized"
+    with pytest.raises(RuntimeError, match="stream memops are unavailable"):
+        disk._probe_wait_sync("wait")
+
+    # a rejected WAIT queues nothing, so there is nothing to wait for either
+    spy.syncs = 0
+    monkeypatch.setattr(_ple_store, "memop_wait_geq", lambda *a: -1)
+    assert disk._probe_wait_sync("auto") is False
+    assert disk._probe_wait_sync("gate") is False
+    assert spy.syncs == 0, "gate mode and a refused WAIT must not touch the stream"
+    disk.close()
 
 
 @requires_cuda

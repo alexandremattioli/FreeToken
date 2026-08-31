@@ -63,16 +63,23 @@ setup(
         # use per-function target attributes (avx512bf16/avx512f) + a runtime
         # __builtin_cpu_supports dispatch, so the single binary stays portable
         # (scalar fallback) -- no global -march is set.
-        CppExtension(
-            name="freetoken.kernel._cpu_moe",
-            sources=[
-                "python/freetoken/kernel/csrc/cpu_moe/cpu_moe_ext.cpp",
-            ],
-            include_dirs=cuda_include_dirs,
-            library_dirs=cuda_library_dirs,
-            libraries=["cudart"],
-            extra_compile_args=_cxx_args("-pthread"),
-        ),
+        # Linux only: those GCC/Clang function attributes and __builtin_cpu_supports
+        # have no MSVC equivalent, so the extension cannot compile on Windows.
+        # freetoken.moe.cpu_executor imports it lazily and
+        # engine._cpu_moe_executor_viable() treats the ImportError as "backend
+        # unavailable", so the runtime degrades instead of failing to start.
+        *([
+            CppExtension(
+                name="freetoken.kernel._cpu_moe",
+                sources=[
+                    "python/freetoken/kernel/csrc/cpu_moe/cpu_moe_ext.cpp",
+                ],
+                include_dirs=cuda_include_dirs,
+                library_dirs=cuda_library_dirs,
+                libraries=["cudart"],
+                extra_compile_args=_cxx_args("-pthread"),
+            )
+        ] if sys.platform == "linux" else []),
         # --ple-backend disk row store; io_uring on Linux, IOCP/pread-pool on Windows
         *([
             CppExtension(
