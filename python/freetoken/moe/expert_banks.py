@@ -63,6 +63,20 @@ def _v4_unsupported(quant):
     )
 
 
+
+
+def _assert_offload_tp_quant_supported(quant_format: str) -> None:
+    from freetoken.distributed import get_tp_info
+
+    if get_tp_info().size <= 1:
+        return
+    if quant_format != "bf16":
+        raise NotImplementedError(
+            f"offloaded MoE tensor parallelism currently supports bf16 expert banks only; "
+            f"got quant_format={quant_format!r} (see issue #62 staging: ds_fp4/nvfp4 next)"
+        )
+
+
 def _bf16_banks(model_path, model_config, device, dtype, dummy, parallel=False, workers=8, chunk=_PARALLEL_CHUNK, decode_target="gpu", layer_sink=None) -> ExpertBanks:
     from freetoken.models.weight import load_moe_expert_sources
 
@@ -335,6 +349,7 @@ def _build_expert_banks(model_path, model_config, device, dtype, dummy, parallel
         return setup(model_path, model_config, **kw)
 
     expert_quant = model_config.expert_quant
+    _assert_offload_tp_quant_supported(expert_quant)
     if expert_quant not in _PROVIDERS:
         raise ValueError(
             f"no expert-bank provider for expert_quant={expert_quant!r} "

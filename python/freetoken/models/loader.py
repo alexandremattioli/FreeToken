@@ -324,6 +324,36 @@ def _alloc_expert_bank(shape: tuple[int, ...], *, dtype: torch.dtype):
     return _PlainBank(torch.empty(shape, dtype=dtype))
 
 
+
+
+def _slice_bf16_expert_layer_for_tp(
+    tensor: "torch.Tensor",
+    packed_name: str,
+    *,
+    intermediate_size: int,
+) -> "torch.Tensor":
+    """Intermediate-dim TP shard for packed bf16 MoE expert layers (#62).
+
+    gate_up_proj is [E, 2I, H] with gate rows [0, I) and up rows [I, 2I).
+    down_proj is [E, H, I] and is column-sharded on I.
+    """
+    from freetoken.distributed import get_tp_info
+    from freetoken.utils import div_even
+
+    tp = get_tp_info()
+    if tp.size <= 1:
+        return tensor
+    i_local = div_even(intermediate_size, tp.size, allow_replicate=False)
+    i_lo = tp.rank * i_local
+    if packed_name == "gate_up_proj":
+        gate = tensor[:, i_lo : i_lo + i_local, :]
+        up = tensor[:, intermediate_size + i_lo : intermediate_size + i_lo + i_local, :]
+        return torch.cat([gate, up], dim=1)
+    if packed_name == "down_proj":
+        return tensor[:, :, i_lo : i_lo + i_local]
+    raise ValueError(f"unexpected packed MoE expert name {packed_name!r}")
+
+
 def _copy_expert_layer_into_bank(
     banks: dict[str, list],
     row_shape: dict[str, tuple[int, ...]],
@@ -353,9 +383,14 @@ def _copy_expert_layer_into_bank(
 
     bank = banks[bank_name][layer]
     if bank is None:
-        banks[bank_name][layer] = bank = _alloc_expert_bank(
-            (config.num_experts, *tensor.shape[1:]), dtype=dtype
+        packed_name = "gate_up_proj" if bank_name == "gate_up" else "down_proj"
+        slice_tensor = _slice_bf16_expert_layer_for_tp(
+            tensor, packed_name, intermediate_size=config.moe_intermediate_size
         )
+        banks[bank_name][layer] = bank = _alloc_expert_bank(
+            (config.num_experts, *slice_tensor.shape[1:]), dtype=dtype
+        )
+        tensor = slice_tensor
     bank.tensor.copy_(tensor)  # whole-layer arrival; pinned later, after fully resident
     seen_layers[bank_name].add(layer)
 
