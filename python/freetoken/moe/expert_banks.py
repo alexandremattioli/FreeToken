@@ -70,10 +70,10 @@ def _assert_offload_tp_quant_supported(quant_format: str) -> None:
 
     if get_tp_info().size <= 1:
         return
-    if quant_format != "bf16":
+    if quant_format not in {"bf16", "nvfp4"}:
         raise NotImplementedError(
-            f"offloaded MoE tensor parallelism currently supports bf16 expert banks only; "
-            f"got quant_format={quant_format!r} (see issue #62 staging: ds_fp4/nvfp4 next)"
+            f"offloaded MoE tensor parallelism currently supports bf16/nvfp4 expert banks only; "
+            f"got quant_format={quant_format!r} (see issue #62 staging: fp8_block/q4_0 next)"
         )
 
 

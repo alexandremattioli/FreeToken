@@ -44,7 +44,42 @@ def _bank_layer(spec: Nvfp4ExpertSourceSpec, layer: int, config) -> int | None:
     return bank_layer
 
 
+
+
+def _nvfp4_intermediate_shard(intermediate_size: int) -> tuple[int, int, int]:
+    """Return (I_full, I_local, i_lo) for nvfp4 MoE bank TP on moe_intermediate_size (#62)."""
+    from freetoken.distributed import get_tp_info
+    from freetoken.utils import div_even
+
+    tp = get_tp_info()
+    if tp.size <= 1:
+        return intermediate_size, intermediate_size, 0
+    i_local = div_even(intermediate_size, tp.size, allow_replicate=False)
+    return intermediate_size, i_local, tp.rank * i_local
+
+
+def _place_nvfp4_gate_up_rows(dst, src, *, i_lo: int, i_local: int, role: str) -> None:
+    rows = src if i_lo == 0 and src.shape[0] == i_local else src[i_lo : i_lo + i_local]
+    if role == "gate":
+        dst[:i_local] = rows
+    elif role == "up":
+        dst[i_local:] = rows
+    else:
+        raise ValueError(f"unexpected nvfp4 gate/up role {role!r}")
+
+
+def _place_nvfp4_down_cols(dst, src, *, i_lo: int, i_local: int) -> None:
+    lo, hi = i_lo // 2, (i_lo + i_local) // 2
+    dst[:] = src[:, lo:hi]
+
+
+def _place_nvfp4_down_scale_cols(dst, src, *, i_lo: int, i_local: int) -> None:
+    lo, hi = i_lo // 16, (i_lo + i_local) // 16
+    dst[:] = src[:, lo:hi]
+
+
 def _alloc_nvfp4_host_banks(num_layers: int, E: int, H: int, I: int):
+    _full, I, _lo = _nvfp4_intermediate_shard(I)
     """6 NVFP4 source banks, one ``[E, ...]`` tensor per layer (independent allocations),
     unpinned (pin-after-fill): register only after fill to skip cudaHostAlloc's slow
     commit. Caller fills each layer's ``.tensor`` then pins it (per-layer, via
@@ -93,7 +128,8 @@ def load_nvfp4_expert_source_banks(
 
     E = config.num_experts
     H = config.hidden_size
-    I = config.moe_intermediate_size
+    I_full = config.moe_intermediate_size
+    I_full, I, i_lo = _nvfp4_intermediate_shard(I_full)
     num_layers = _num_moe_layers(config)
 
     for shard in sorted(set(weight_map.values())):
@@ -158,23 +194,23 @@ def load_nvfp4_expert_source_banks(
                     tensor = f.get_tensor(name)
                     if kind == "weight":
                         if role == "gate":
-                            gate_up_packed[bank_layer_id][expert, :I] = tensor
+                            _place_nvfp4_gate_up_rows(gate_up_packed[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I, role="gate")
                         elif role == "up":
-                            gate_up_packed[bank_layer_id][expert, I:] = tensor
+                            _place_nvfp4_gate_up_rows(gate_up_packed[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I, role="up")
                         elif role == "down":
-                            down_packed[bank_layer_id][expert] = tensor
+                            _place_nvfp4_down_cols(down_packed[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I)
                         else:
                             raise ValueError(f"{spec.desc}: unknown projection role {role!r}")
                     else:
                         global_scale = globals_map[(layer, expert, proj)]
                         if role == "gate":
-                            gate_up_scale[bank_layer_id][expert, :I] = tensor
-                            gate_up_global[bank_layer_id][expert, :I] = global_scale
+                            _place_nvfp4_gate_up_rows(gate_up_scale[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I, role="gate")
+                            _place_nvfp4_gate_up_rows(gate_up_global[bank_layer_id][expert], global_scale, i_lo=i_lo, i_local=I, role="gate")
                         elif role == "up":
-                            gate_up_scale[bank_layer_id][expert, I:] = tensor
-                            gate_up_global[bank_layer_id][expert, I:] = global_scale
+                            _place_nvfp4_gate_up_rows(gate_up_scale[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I, role="up")
+                            _place_nvfp4_gate_up_rows(gate_up_global[bank_layer_id][expert], global_scale, i_lo=i_lo, i_local=I, role="up")
                         elif role == "down":
-                            down_scale[bank_layer_id][expert] = tensor
+                            _place_nvfp4_down_scale_cols(down_scale[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I)
                             down_global[bank_layer_id][expert] = global_scale
                         else:
                             raise ValueError(f"{spec.desc}: unknown projection role {role!r}")
@@ -224,7 +260,8 @@ def load_nvfp4_expert_source_banks_parallel(
 
     E = config.num_experts
     H = config.hidden_size
-    I = config.moe_intermediate_size
+    I_full = config.moe_intermediate_size
+    I_full, I, i_lo = _nvfp4_intermediate_shard(I_full)
     num_layers = _num_moe_layers(config)
 
     weight_info: dict[str, tuple[re.Match[str], int]] = {}  # name -> (match, bank_layer)
@@ -282,21 +319,21 @@ def load_nvfp4_expert_source_banks_parallel(
             kind = match.group("kind")
             if kind == "weight":
                 if role == "gate":
-                    gate_up_packed[bank_layer_id][expert, :I] = tensor
+                    _place_nvfp4_gate_up_rows(gate_up_packed[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I, role="gate")
                 elif role == "up":
-                    gate_up_packed[bank_layer_id][expert, I:] = tensor
+                    _place_nvfp4_gate_up_rows(gate_up_packed[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I, role="up")
                 else:
-                    down_packed[bank_layer_id][expert] = tensor
+                    _place_nvfp4_down_cols(down_packed[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I)
             else:
                 g = globals_map[(layer, expert, proj)]
                 if role == "gate":
-                    gate_up_scale[bank_layer_id][expert, :I] = tensor
+                    _place_nvfp4_gate_up_rows(gate_up_scale[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I, role="gate")
                     gate_up_global[bank_layer_id][expert, :I] = g
                 elif role == "up":
-                    gate_up_scale[bank_layer_id][expert, I:] = tensor
+                    _place_nvfp4_gate_up_rows(gate_up_scale[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I, role="up")
                     gate_up_global[bank_layer_id][expert, I:] = g
                 else:
-                    down_scale[bank_layer_id][expert] = tensor
+                    _place_nvfp4_down_scale_cols(down_scale[bank_layer_id][expert], tensor, i_lo=i_lo, i_local=I)
                     down_global[bank_layer_id][expert] = g
             tracker.note(bank_layer_id)
             placed += 1

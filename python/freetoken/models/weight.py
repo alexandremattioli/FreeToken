@@ -383,7 +383,8 @@ def dummy_nvfp4_expert_sources(config) -> dict[str, list[torch.Tensor]]:
     """
     num_layers = _num_moe_layers(config)
     E = config.num_experts
-    H, I = config.hidden_size, config.moe_intermediate_size
+    H = config.hidden_size
+    I = div_even(config.moe_intermediate_size, get_tp_info().size)
     fp8 = torch.float8_e4m3fn
 
     def bank(*shape: int, dtype: torch.dtype) -> list[torch.Tensor]:
