@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -196,6 +197,9 @@ def test_layouts_readers_and_errors(tmp_path):
     # thread-pool fallback must produce the same bytes as io_uring
     ring, _, args = _make_store(tmp_path)
     pool, _, _ = _make_store(tmp_path, write=False, use_io_uring=False)
+    if os.name == "nt":
+        assert ring.io_backend().startswith("iocp"), ring.io_backend()
+        assert pool.io_backend().startswith("pread-pool"), pool.io_backend()
     gen2 = torch.Generator().manual_seed(31)
     seq = torch.randint(0, EOS, (150,), generator=gen2, dtype=torch.int64).tolist()
     assert torch.equal(_fill(pool, args, (EOS, EOS), seq), _fill(ring, args, (EOS, EOS), seq)), "pool vs ring"
@@ -252,6 +256,17 @@ def test_layouts_readers_and_errors(tmp_path):
     }
     with pytest.raises(ValueError, match="hash addresses"):
         DiskRowTable(source_from_safetensors(str(tmp_path)), constants)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path handling")
+def test_windows_unicode_checkpoint_path(tmp_path):
+    folder = tmp_path / "PLE-模型-é"
+    folder.mkdir()
+    store, table, args = _make_store(folder)
+    got = _fill(store, args, (EOS, EOS), [3, 4, 5, 6])
+    emb = _embedding()
+    ids = emb.row_ids(_meta([[3, 4, 5, 6]], [[EOS, EOS]]))
+    assert torch.equal(got, table[ids.reshape(-1)].reshape(-1))
 
 
 @requires_cuda
@@ -327,8 +342,11 @@ def test_graph_sync_protocol(tmp_path, monkeypatch):
         ids = emb.row_ids(_meta([[7]], [[3, 4]], decode=True)).cuda()
         assert _bitwise_equal(out, oracle.lookup(ids)), "forward_host_ctx deferred"
 
-    # gate mode: the hook fills inline and returns no deferred
+    # gate mode: the hook fills inline and returns no deferred. Use a fresh checkpoint
+    # directory because Windows readers intentionally keep the first table files open.
     monkeypatch.setenv("FREETOKEN_PLE_SYNC", "gate")
-    gated, _, _ = _make_table(tmp_path)
+    gated_path = tmp_path / "gated"
+    gated_path.mkdir()
+    gated, _, _ = _make_table(gated_path)
     assert not gated._wait_sync
     assert gated.host_fill_batch(_decode_batch([3, 4], 5), use_graph=True) is None

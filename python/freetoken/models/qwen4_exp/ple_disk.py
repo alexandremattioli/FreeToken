@@ -14,7 +14,7 @@ import safetensors
 import torch
 
 from freetoken.core import Batch
-from freetoken.kernel.pinned import alloc_pinned_tensor
+from freetoken.kernel.pinned import alloc_pinned_tensor, device_ptr
 from freetoken.utils import init_logger
 
 from .weight import (
@@ -170,8 +170,8 @@ class DiskRowTable:
         scratch.zero_()
         stream = torch.cuda.current_stream(self._device)
         ok = (
-            _ple_store.memop_write(stream.cuda_stream, scratch.data_ptr(), 7) == 0
-            and _ple_store.memop_wait_geq(stream.cuda_stream, scratch.data_ptr(), 7) == 0
+            _ple_store.memop_write(stream.cuda_stream, device_ptr(scratch), 7) == 0
+            and _ple_store.memop_wait_geq(stream.cuda_stream, device_ptr(scratch), 7) == 0
         )
         if ok:
             stream.synchronize()
@@ -250,7 +250,7 @@ class DiskRowTable:
             from freetoken.kernel import _ple_store
 
             _ple_store.memop_wait_reset(
-                torch.cuda.current_stream(self._device).cuda_stream, self._flag.data_ptr()
+                torch.cuda.current_stream(self._device).cuda_stream, device_ptr(self._flag)
             )
         pinned, dev = (
             (self._graph_pinned, self._graph_dev) if capturing else (self._eager_pinned, self._eager_dev)

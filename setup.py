@@ -27,10 +27,19 @@ def _cuda_runtime_paths() -> tuple[list[str], list[str]]:
             "because it links against the CUDA runtime API."
         )
     cuda_home = Path(CUDA_HOME)
-    library_dirs = [str(cuda_home / "lib64")]
-    if (cuda_home / "lib").exists():
-        library_dirs.append(str(cuda_home / "lib"))
+    if sys.platform == "win32":
+        library_dirs = [str(cuda_home / "lib" / "x64")]
+    else:
+        library_dirs = [str(cuda_home / "lib64")]
+        if (cuda_home / "lib").exists():
+            library_dirs.append(str(cuda_home / "lib"))
     return [str(cuda_home / "include")], library_dirs
+
+
+def _cxx_args(*extra: str) -> list[str]:
+    if sys.platform == "win32":
+        return ["/O2", "/std:c++17"]
+    return ["-O3", "-std=c++17", *extra]
 
 
 cuda_include_dirs, cuda_library_dirs = _cuda_runtime_paths()
@@ -47,7 +56,7 @@ setup(
             include_dirs=cuda_include_dirs,
             library_dirs=cuda_library_dirs,
             libraries=["cudart"],
-            extra_compile_args=["-O3", "-std=c++17"],
+            extra_compile_args=_cxx_args(),
         ),
         # CPU-compute MoE executor for --moe-backend cpu. Links cudart for the
         # cudaLaunchHostFunc submit/sync graph nodes; the bf16 GEMV microkernels
@@ -62,18 +71,18 @@ setup(
             include_dirs=cuda_include_dirs,
             library_dirs=cuda_library_dirs,
             libraries=["cudart"],
-            extra_compile_args=["-O3", "-std=c++17", "-pthread"],
+            extra_compile_args=_cxx_args("-pthread"),
         ),
-        # --ple-backend disk row store; Linux-only until the TableFile/BatchReader seams grow Windows bodies
+        # --ple-backend disk row store; io_uring on Linux, IOCP/pread-pool on Windows
         *([
             CppExtension(
                 name="freetoken.kernel._ple_store",
                 sources=[
                     "python/freetoken/kernel/csrc/ple_store/ple_store_ext.cpp",
                 ],
-                extra_compile_args=["-O3", "-std=c++17"],
+                extra_compile_args=_cxx_args(),
             )
-        ] if sys.platform == "linux" else []),
+        ] if sys.platform in ("linux", "win32") else []),
     ],
     cmdclass={"build_ext": BuildExtension.with_options(use_ninja=True)},
 )
