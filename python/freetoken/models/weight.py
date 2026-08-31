@@ -90,6 +90,9 @@ def iter_expert_tensors_parallel(
     Peak host memory is ~(prefetch+1) shards + the banks the caller fills. Order is
     shard-then-header order (NOT global), so the consumer must place by ``name``.
     """
+    if prefetch < 1:
+        raise ValueError(f"expert prefetch must be >= 1, got {prefetch}")
+
     from freetoken.utils.hf import download_hf_weight
 
     model_path = download_hf_weight(model_path)  # resolve hub id -> local (parity w/ serial)
@@ -380,7 +383,8 @@ def dummy_nvfp4_expert_sources(config) -> dict[str, list[torch.Tensor]]:
     """
     num_layers = _num_moe_layers(config)
     E = config.num_experts
-    H, I = config.hidden_size, config.moe_intermediate_size
+    H = config.hidden_size
+    I = div_even(config.moe_intermediate_size, get_tp_info().size)
     fp8 = torch.float8_e4m3fn
 
     def bank(*shape: int, dtype: torch.dtype) -> list[torch.Tensor]:
